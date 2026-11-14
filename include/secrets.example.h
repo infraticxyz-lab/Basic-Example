@@ -1,0 +1,10 @@
+// Copy to secrets.h and fill in your values. secrets.h is not added to git.
+#pragma once
+
+#define SECRET_WIFI_SSID "YOUR_WIFI_SSID"
+#define SECRET_WIFI_PASS "YOUR_WIFI_PASSWORD"
+
+// Devnet wallets (Base58)
+#define SECRET_BUYER_PRIVATE_KEY_B58 "BUYER_PRIVATE_KEY_BASE58"
+#define SECRET_SELLER_PRIVATE_KEY_B58 "SELLER_PRIVATE_KEY_BASE58"
+#define SECRET_AUTHORITY_PRIVATE_KEY_B58 "AUTHORITY_PRIVATE_KEY_BASE58"

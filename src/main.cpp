@@ -1,234 +1,494 @@
-#include <TFT_eSPI.h>
-#include <SPI.h>
 #include <Arduino.h>
-#include <DHT.h>
 #include <WiFi.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
 #include "Infratic-lib.h"
+#include "secrets.h" // copy from include/secrets.example.h
 
-String lastTxSignature;
-bool initDone = false;
-String derivedPDA = "";
-uint8_t pdaBump = 0;
+// ============================================================================
+// == 1. USER SETTINGS ==
+// ============================================================================
 
-#define DHTPIN 21
-#define DHTTYPE DHT11
+// --- WiFi Settings ---
+const char *WIFI_SSID = SECRET_WIFI_SSID;
+const char *WIFI_PASS = SECRET_WIFI_PASS;
 
-const char* ssid     = "YOUR_WIFI_SSID";
-const char* password = "YOUR_WIFI_PASSWORD";
-const String PRIVATE_KEY_BASE58 = "PRIVATE_KEY_BASE58";
-const String PUBLIC_KEY_BASE58 = "PUBLIC_KEY_BASE58";
-// const String PUBLIC_KEY_BASE58 = "U2Ap2uLGYVPR6MLmwCoo3jLEZJC4ktNjoPxBcCKJAvo";
-const String ProgramIdBase58 = "7GgVT6MYfd1q9oBrQH9pPCoLFaBZDNX7TK1Bm74nmEd5";
+// --- Solana Settings (DEVNET) ---
+const String RPC_URL = "https://api.devnet.solana.com";
 
-const String solanaRpcUrl = "https://api.devnet.solana.com";
+// Deployed X402 escrow program
+const String MY_ESCROW_PROGRAM_ID = "3kk7vGfWwT7Uq7M6uV5cfSyXodbsr7Py6gmBYDCMvstQ";
 
-Infratic solana(solanaRpcUrl);
-DHT dht(DHTPIN, DHTTYPE);
+// --- DEVNET Wallets (MUST HAVE DEVNET SOL!) ---
 
-bool deriveTempDataPDA(String& outPDA, uint8_t& outBump) {
-    Serial.println("\n Deriving PDA");
+// 1. BUYER
+const String BUYER_PRIVATE_KEY_B58 = SECRET_BUYER_PRIVATE_KEY_B58;
+const String BUYER_PUBLIC_KEY_B58 = "U2Ap2uLGYVPR6MLmwCoo3jLEZJC4ktNjoPxBcCKJAvo";
+
+// 2. SELLER
+const String SELLER_PRIVATE_KEY_B58 = SECRET_SELLER_PRIVATE_KEY_B58;
+const String SELLER_PUBLIC_KEY_B58 = "EGe9wu8a2akz8jT8EXJtPpZvuuHNFvBMewKPzYNZL7oN";
+
+// 3. AUTHORITY (for force_close)
+const String AUTHORITY_PRIVATE_KEY_B58 = SECRET_AUTHORITY_PRIVATE_KEY_B58;
+const String AUTHORITY_PUBLIC_KEY_B58 = "AUTHORITY_PUBLIC_KEY_BASE58";
+
+// ============================================================================
+// == 2. LIBRARY SETUP ==
+// ============================================================================
+
+Infratic solana(RPC_URL);
+
+// ============================================================================
+// == 3. WIFI CONNECTION ==
+// ============================================================================
+
+void setupWiFi()
+{
+    Serial.println();
+    Serial.print("🌐 Connecting to WiFi: ");
+    Serial.print(WIFI_SSID);
+
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
     
-    std::vector<uint8_t> authBytes = base58ToPubkey(PUBLIC_KEY_BASE58);
-    std::vector<std::vector<uint8_t>> seeds = {
-        {'t','e','m','p','_','d','a','t','a'},
-        authBytes
-    };
-    
-    if (solana.derivePDA(seeds, ProgramIdBase58, outPDA, outBump)) {
-        Serial.println("✅ PDA: " + outPDA);
-        Serial.printf("   Bump: %d\n", outBump);
-        return true;
-    }
-    
-    Serial.println("❌ PDA derivation failed");
-    return false;
-}
-
-void sendAnchorInstructionWithPDA(
-    const std::string& functionName,
-    const std::vector<uint8_t>& payload
-) {
-
-    uint8_t privateKey[128];
-    size_t privLen = sizeof(privateKey);
-    if (!base58Decode(PRIVATE_KEY_BASE58, privateKey, privLen) || privLen < 64) {
-        Serial.println("❌ Private key decode failed");
-        return;
-    }
-
-    Pubkey authority = Pubkey::fromBase58(PUBLIC_KEY_BASE58);
-    Keypair signer = Keypair::fromPrivateKey(privateKey);
-    
-    std::vector<uint8_t> programId = base58ToPubkey(ProgramIdBase58);
-    Pubkey pda = Pubkey::fromBase58(derivedPDA);
-
-    std::vector<uint8_t> discriminator = solana.calculateDiscriminator(functionName);
-    std::vector<uint8_t> data = discriminator;
-    data.insert(data.end(), payload.begin(), payload.end());
-
-    Instruction ix(
-        Pubkey{programId},
-        functionName == "initialize" ? std::vector<AccountMeta>{
-            AccountMeta::writable(pda, false),
-            AccountMeta::writable(authority, true),
-            AccountMeta{Pubkey::fromBase58("11111111111111111111111111111111"), false, false}
-        } : std::vector<AccountMeta>{
-            AccountMeta::writable(pda, false),
-            AccountMeta::signer(authority)
-        },
-        data
-    );
-
-    Transaction tx;
-    tx.fee_payer = authority;
-    tx.recent_blockhash = solana.getLatestBlockhash();
-    
-    if (tx.recent_blockhash.isEmpty()) {
-        Serial.println("❌ Failed to get blockhash!");
-        return;
-    }
-    
-    Serial.println("✓ Blockhash: " + tx.recent_blockhash);
-    
-    tx.add(ix);
-    tx.sign({signer});
-    
-    String txBase64 = tx.serializeBase64();
-    Serial.printf("✓ Transaction serialized: %d bytes\n", txBase64.length());
-
-    String txSig;
-    if (solana.sendRawTransaction(txBase64, txSig)) {
-        lastTxSignature = txSig;
-        Serial.println("✅ Transaction sent!");
-        Serial.println("   Signature: " + txSig);
-    } else {
-        Serial.println("❌ Transaction failed");
-    }
-}
-
-bool confirmTransaction(const String& txSignature) {
-    if (txSignature.isEmpty()) {
-        Serial.println("⚠️ No signature to confirm");
-        return false;
-    }
-    
-    Serial.println("\n=== 🔹 Confirming ===");
-    Serial.println("   Sig: " + txSignature.substring(0, 16) + "...");
-    
-    if (solana.confirmTransaction(txSignature, 15000)) {
-        Serial.println("✅ Confirmed");
-        return true;
-    } else {
-        Serial.println("❌ Not confirmed");
-        return false;
-    }
-}
-
-void checkAccountExists() {
-    Serial.println("\n Checking Account");
-    Serial.println("   PDA: " + derivedPDA);
-    
-    uint64_t balance;
-    if (solana.getSolBalance(derivedPDA, balance)) {
-        Serial.printf("   Balance: %llu lamports\n", balance);
-        if (balance > 0) {
-            Serial.println("   ✅ Account exists");
-            initDone = true;
-        }
-    } else {
-        Serial.println("   ⚠️ Account not found");
-    }
-}
-
-void callInitialize() {
-    Serial.println("\nInitializing");
-    
-    std::vector<uint8_t> payload;
-    sendAnchorInstructionWithPDA("initialize", payload);
-    
-    delay(3000);
-    
-    if (confirmTransaction(lastTxSignature)) {
-        initDone = true;
-        Serial.println("✅ Init successful");
-    } else {
-        Serial.println("⚠️ Init failed may already exist");
-        initDone = true;
-    }
-}
-
-void callUpdateTemperature(int64_t temperature, int64_t humidity) {
-    Serial.println("Sensor Update");
-    Serial.printf("🌡️  %.1f °C\n", temperature/10.0);
-    Serial.printf("💧 %.1f %%\n", humidity/10.0);
-    
-    std::vector<uint8_t> payload;
-    std::vector<uint8_t> tempEncoded = encodeU64LE((uint64_t)temperature);
-    std::vector<uint8_t> humidityEncoded = encodeU64LE((uint64_t)humidity);
-
-    payload.insert(payload.end(), tempEncoded.begin(), tempEncoded.end());
-    payload.insert(payload.end(), humidityEncoded.begin(), humidityEncoded.end());
-    
-    sendAnchorInstructionWithPDA("update_temperature", payload);
-    
-    delay(3000);
-    confirmTransaction(lastTxSignature);
-}
-
-void setup() {
-    Serial.begin(115200);
-    delay(2000);
-
-    Serial.println("📡 WiFi connecting...");
-    WiFi.begin(ssid, password);
-    
-    while (WiFi.status() != WL_CONNECTED) {
+    int attempts = 0;
+    while (WiFi.status() != WL_CONNECTED && attempts < 20)
+    {
         delay(500);
         Serial.print(".");
-    }
-    
-    Serial.println("\n✅ WiFi: " + WiFi.localIP().toString());
-
-    dht.begin();
-    Serial.println("✅ DHT11 ready");
-    
-    delay(2000);
-
-    if (!deriveTempDataPDA(derivedPDA, pdaBump)) {
-        Serial.println("❌ FATAL: No PDA");
-        while(1) delay(1000);
+        attempts++;
     }
 
-    delay(2000);
-
-    checkAccountExists();
-    
-    if (!initDone) {
-        delay(2000);
-        callInitialize();
+    if (WiFi.status() == WL_CONNECTED)
+    {
+        Serial.println("\n✅ WiFi connected!");
+        Serial.print("   IP Address: ");
+        Serial.println(WiFi.localIP());
     }
-    
-    Serial.println("\n✅ Setup done\n");
+    else
+    {
+        Serial.println("\n❌ WiFi connection failed!");
+    }
 }
 
-void loop() {
-    if (!initDone) {
-        delay(5000);
+// ============================================================================
+// == 4. HELPERS ==
+// ============================================================================
+
+/**
+ * @brief Prints the escrow status
+ */
+void printEscrowStatus(EscrowStatus status)
+{
+    Serial.print("   📊 Status: ");
+    switch (status)
+    {
+    case EscrowStatus::Active:
+        Serial.println("Active");
+        break;
+    case EscrowStatus::Completed:
+        Serial.println("Completed");
+        break;
+    case EscrowStatus::Cancelled:
+        Serial.println("Cancelled");
+        break;
+    case EscrowStatus::Disputed:
+        Serial.println("Disputed");
+        break;
+    case EscrowStatus::ForceClosed:
+        Serial.println("ForceClosed");
+        break;
+    default:
+        Serial.println("Unknown");
+        break;
+    }
+}
+
+/**
+ * @brief Checks a wallet balance
+ */
+bool checkBalance(const String &pubkey, const String &name, uint64_t requiredAmount = 0)
+{
+    uint64_t balance;
+    if (!solana.getSolBalance(pubkey, balance))
+    {
+        Serial.println("❌ Could not read balance: " + name);
+        return false;
+    }
+
+    double sol = balance / 1000000000.0;
+    Serial.printf("💰 %s Balance: %.4f SOL (%llu lamports)\n", 
+                 name.c_str(), sol, balance);
+
+    if (requiredAmount > 0 && balance < requiredAmount)
+    {
+        Serial.printf("❌ Insufficient balance! Required: %llu lamports\n", requiredAmount);
+        return false;
+    }
+
+    return true;
+}
+
+// ============================================================================
+// == 5. SCENARIO: HAPPY PATH ==
+// ============================================================================
+
+void run_happy_path_scenario()
+{
+    Serial.println("\n" + String('=').substring(0, 60));
+    Serial.println("=== SCENARIO: HAPPY PATH ===");
+    Serial.println(String('=').substring(0, 60));
+
+    // --- Parameters ---
+    // ✅ Unique order ID for every test
+    String orderId = "v9" + String((uint32_t)millis()) + "_" + String(random(1000, 9999));
+    uint64_t amount = 10000000; // 0.01 SOL
+    int64_t expiration = 180;   // 180 seconds (3 minutes)
+
+    Serial.println("\n📦 Order Info:");
+    Serial.println("   Order ID: " + orderId);
+    Serial.printf("   Amount: 0.01 SOL (%llu lamports)\n", amount);
+    Serial.printf("   Duration: %lld seconds\n", expiration);
+
+    // --- Balance Check ---
+    Serial.println("\n💰 Balance Checks:");
+    uint64_t requiredTotal = amount + 6000000; // amount + rent (~0.006 SOL)
+    
+    if (!checkBalance(BUYER_PUBLIC_KEY_B58, "Buyer", requiredTotal))
+    {
+        Serial.println("\n⚠️  Buyer does not have enough SOL!");
+        Serial.println("   Get devnet SOL: https://solfaucet.com");
+        return;
+    }
+    
+    checkBalance(SELLER_PUBLIC_KEY_B58, "Seller");
+
+    // --- 1. CREATE ESCROW ---
+    Serial.println("\n" + String('-').substring(0, 60));
+    Serial.println("STEP 1: Create Escrow (Buyer)");
+    Serial.println(String('-').substring(0, 60));
+
+    EscrowCreateResult createResult = solana.escrow_create(
+        BUYER_PRIVATE_KEY_B58,
+        BUYER_PUBLIC_KEY_B58,
+        SELLER_PUBLIC_KEY_B58,
+        amount,
+        orderId,
+        expiration);
+
+    if (!createResult.success)
+    {
+        Serial.println("\n❌ ERROR: Could not create escrow!");
+        Serial.println("   Reason: " + createResult.errorMessage);
         return;
     }
 
-    delay(5000);
+    String escrowPda = createResult.escrowPDA;
+    Serial.println("\n✅ Escrow created successfully!");
+    Serial.println("   PDA: " + escrowPda);
+    Serial.println("   Tx: " + createResult.txSignature);
 
-    float h = dht.readHumidity();
-    float t = dht.readTemperature();
+    delay(8000); // wait for the chain to catch up
 
-    if (isnan(h) || isnan(t)) {
-        Serial.println("❌ Sensor error");
+    // --- 2. STATUS CHECK (Initial) ---
+    Serial.println("\n" + String('-').substring(0, 60));
+    Serial.println("STEP 2: Initial Status Check");
+    Serial.println(String('-').substring(0, 60));
+
+    EscrowAccountResult accountResult = solana.getEscrowAccount(escrowPda, "confirmed");
+
+    if (!accountResult.success)
+    {
+        Serial.println("❌ Could not read escrow account: " + accountResult.errorMessage);
         return;
     }
 
-    int64_t temperature = (int64_t)(t * 10);
-    int64_t humidity = (int64_t)(h * 10);
+    Serial.println("✅ Escrow Info:");
+    printEscrowStatus(accountResult.account.status);
+    Serial.println("   Buyer: " + accountResult.account.buyer);
+    Serial.println("   Seller: " + accountResult.account.seller);
+    Serial.printf("   Amount: %llu lamports\n", accountResult.account.amount);
+    Serial.printf("   Created: %lld\n", accountResult.account.createdAt);
+    Serial.printf("   Expires: %lld\n", accountResult.account.expiresAt);
 
-    callUpdateTemperature(temperature, humidity);
+    // --- 3. CONFIRM DELIVERY (Seller) ---
+    Serial.println("\n" + String('-').substring(0, 60));
+    Serial.println("STEP 3: Confirm Delivery (Seller)");
+    Serial.println(String('-').substring(0, 60));
+
+    String proof = "DELIVERY_PROOF_" + String((uint32_t)millis());
+    Serial.println("📦 Shipment Tracking: " + proof);
+
+    EscrowTxResult confirmResult = solana.escrow_confirmDelivery(
+        SELLER_PRIVATE_KEY_B58,
+        SELLER_PUBLIC_KEY_B58,
+        escrowPda,
+        proof);
+
+    if (!confirmResult.success)
+    {
+        Serial.println("❌ Could not confirm delivery: " + confirmResult.errorMessage);
+        return;
+    }
+
+    Serial.println("✅ Delivery confirmed!");
+    Serial.println("   Tx: " + confirmResult.txSignature);
+
+    delay(8000);
+
+    // --- 4. STATUS CHECK (After Confirmation) ---
+    Serial.println("\n" + String('-').substring(0, 60));
+    Serial.println("STEP 4: Status Check After Confirmation");
+    Serial.println(String('-').substring(0, 60));
+
+    delay(10000);
+
+    accountResult = solana.getEscrowAccount(escrowPda, "confirmed");
+
+    if (accountResult.success)
+    {
+        Serial.println("✅ Current Status:");
+        Serial.println("   Delivery Confirmed: " + String(accountResult.account.deliveryConfirmed ? "✅ YES" : "❌ NO"));
+        Serial.println("   Proof: " + accountResult.account.proofHash);
+    }
+
+    // --- 5. RELEASE ESCROW (Buyer) ---
+    Serial.println("\n" + String('-').substring(0, 60));
+    Serial.println("STEP 5: Release Escrow (Buyer)");
+    Serial.println(String('-').substring(0, 60));
+
+    EscrowTxResult releaseResult = solana.escrow_release(
+        BUYER_PRIVATE_KEY_B58,
+        BUYER_PUBLIC_KEY_B58,
+        SELLER_PUBLIC_KEY_B58,
+        escrowPda);
+
+    if (!releaseResult.success)
+    {
+        Serial.println("❌ Could not release escrow: " + releaseResult.errorMessage);
+        return;
+    }
+
+    Serial.println("✅ Payment sent to the seller!");
+    Serial.println("   Tx: " + releaseResult.txSignature);
+
+    delay(8000);
+
+    // --- 6. FINAL STATUS CHECK ---
+    Serial.println("\n" + String('-').substring(0, 60));
+    Serial.println("STEP 6: Final Status Check");
+    Serial.println(String('-').substring(0, 60));
+
+    accountResult = solana.getEscrowAccount(escrowPda, "finalized");
+
+    if (accountResult.success)
+    {
+        Serial.println("✅ Final Status:");
+        printEscrowStatus(accountResult.account.status);
+    }
+
+    // --- Balance Check (Final) ---
+    Serial.println("\n💰 Balances After Transaction:");
+    checkBalance(BUYER_PUBLIC_KEY_B58, "Buyer");
+    checkBalance(SELLER_PUBLIC_KEY_B58, "Seller");
+
+    Serial.println("\n" + String('=').substring(0, 60));
+    Serial.println("✅ HAPPY PATH SCENARIO COMPLETED!");
+    Serial.println(String('=').substring(0, 60));
+}
+
+// ============================================================================
+// == 6. SCENARIO: CANCEL ==
+// ============================================================================
+
+void run_cancel_scenario()
+{
+    Serial.println("\n" + String('=').substring(0, 60));
+    Serial.println("=== SCENARIO: CANCEL ===");
+    Serial.println(String('=').substring(0, 60));
+
+    String orderId = "cancel_order_" + String((uint32_t)millis());
+    uint64_t amount = 5000000; // 0.005 SOL
+    int64_t expiration = 30;   // 30 seconds (short for testing)
+
+    Serial.println("\n📦 Order Info:");
+    Serial.println("   Order ID: " + orderId);
+    Serial.printf("   Amount: 0.005 SOL (%llu lamports)\n", amount);
+    Serial.printf("   Duration: %lld seconds\n", expiration);
+
+    // --- 1. CREATE ESCROW ---
+    Serial.println("\n--- STEP 1: Create Escrow ---");
+    
+    EscrowCreateResult createResult = solana.escrow_create(
+        BUYER_PRIVATE_KEY_B58,
+        BUYER_PUBLIC_KEY_B58,
+        SELLER_PUBLIC_KEY_B58,
+        amount,
+        orderId,
+        expiration);
+
+    if (!createResult.success)
+    {
+        Serial.println("❌ Could not create escrow: " + createResult.errorMessage);
+        return;
+    }
+
+    String escrowPda = createResult.escrowPDA;
+    Serial.println("✅ Escrow created: " + escrowPda);
+
+    // --- 2. WAIT FOR EXPIRATION ---
+    Serial.printf("\n⏳ Waiting %lld seconds...\n", expiration + 5);
+    delay((expiration + 5) * 1000);
+    Serial.println("✅ Wait finished.");
+
+    // --- 3. CANCEL ESCROW ---
+    Serial.println("\n--- STEP 3: Cancel Escrow ---");
+    
+    EscrowTxResult cancelResult = solana.escrow_cancel(
+        BUYER_PRIVATE_KEY_B58,
+        BUYER_PUBLIC_KEY_B58,
+        escrowPda);
+
+    if (!cancelResult.success)
+    {
+        Serial.println("❌ Could not cancel: " + cancelResult.errorMessage);
+        return;
+    }
+
+    Serial.println("✅ Escrow cancelled, funds refunded!");
+    Serial.println("   Tx: " + cancelResult.txSignature);
+
+    Serial.println("\n" + String('=').substring(0, 60));
+    Serial.println("✅ CANCEL SCENARIO COMPLETED!");
+    Serial.println(String('=').substring(0, 60));
+}
+
+// ============================================================================
+// == 7. SCENARIO: DISPUTE ==
+// ============================================================================
+
+void run_dispute_scenario()
+{
+    Serial.println("\n" + String('=').substring(0, 60));
+    Serial.println("=== SCENARIO: DISPUTE ===");
+    Serial.println(String('=').substring(0, 60));
+
+    String orderId = "dispute_order_" + String((uint32_t)millis());
+    uint64_t amount = 8000000; // 0.008 SOL
+    int64_t expiration = 300;  // 5 minutes
+
+    // --- 1. CREATE ESCROW ---
+    Serial.println("\n--- STEP 1: Create Escrow ---");
+    
+    EscrowCreateResult createResult = solana.escrow_create(
+        BUYER_PRIVATE_KEY_B58,
+        BUYER_PUBLIC_KEY_B58,
+        SELLER_PUBLIC_KEY_B58,
+        amount,
+        orderId,
+        expiration);
+
+    if (!createResult.success)
+    {
+        Serial.println("❌ Could not create escrow: " + createResult.errorMessage);
+        return;
+    }
+
+    String escrowPda = createResult.escrowPDA;
+    Serial.println("✅ Escrow created: " + escrowPda);
+
+    delay(8000);
+
+    // --- 2. INITIATE DISPUTE ---
+    Serial.println("\n--- STEP 2: Initiate Dispute ---");
+    
+    String reason = "Item arrived damaged";
+    String evidence = "https://example.com/photo-evidence.jpg";
+
+    EscrowTxResult disputeResult = solana.escrow_initiateDispute(
+        SELLER_PRIVATE_KEY_B58,
+        SELLER_PUBLIC_KEY_B58,
+        escrowPda,
+        reason,
+        evidence);
+
+    if (!disputeResult.success)
+    {
+        Serial.println("❌ Could not initiate dispute: " + disputeResult.errorMessage);
+        return;
+    }
+
+    Serial.println("✅ Dispute recorded!");
+    Serial.println("   Reason: " + reason);
+    Serial.println("   Proof: " + evidence);
+
+    Serial.println("\n" + String('=').substring(0, 60));
+    Serial.println("✅ DISPUTE SCENARIO COMPLETED!");
+    Serial.println(String('=').substring(0, 60));
+}
+
+// ============================================================================
+// == 8. SETUP AND LOOP ==
+// ============================================================================
+
+void setup()
+{
+    Serial.begin(115200);
+    while (!Serial)
+        ;
+    delay(1000);
+
+    Serial.println("\n\n");
+    Serial.println("╔════════════════════════════════════════════════════════╗");
+    Serial.println("║       X402 ESCROW PROTOCOL - ESP32 TEST SUITE         ║");
+    Serial.println("║              Solana Devnet Integration                ║");
+    Serial.println("╚════════════════════════════════════════════════════════╝");
+
+    // 1. WiFi connection
+    setupWiFi();
+
+    if (WiFi.status() != WL_CONNECTED)
+    {
+        Serial.println("❌ WiFi connection required! Program stopped.");
+        while (true)
+            delay(1000);
+    }
+
+    // 2. Library settings
+    solana.setEscrowProgramId(MY_ESCROW_PROGRAM_ID);
+    Serial.println("\n✅ X402 Escrow Program ID set");
+    Serial.println("   Program: " + MY_ESCROW_PROGRAM_ID);
+
+    delay(2000);
+}
+
+void loop()
+{
+    Serial.println("\n\n>>> STARTING TEST <<<\n");
+
+    // ==========================================================
+    // CHOOSE THE SCENARIO TO RUN
+    // ==========================================================
+
+    // Option 1: Happy path (successful flow)
+    run_happy_path_scenario();
+
+    // Option 2: Cancel scenario
+    // run_cancel_scenario();
+
+    // Option 3: Dispute scenario
+    // run_dispute_scenario();
+
+    // ==========================================================
+
+    Serial.println("\n\n╔════════════════════════════════════════════════════════╗");
+    Serial.println("║              TEST COMPLETED                            ║");
+    Serial.println("║   Press RESET on the ESP32 to run again               ║");
+    Serial.println("╚════════════════════════════════════════════════════════╝\n");
+
+    // Endless loop (prevents re-running)
+    while (true)
+    {
+        delay(10000);
+    }
 }

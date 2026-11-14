@@ -1,4 +1,7 @@
 test
 .DS_Store
-include
+include/*
 lib
+!include/secrets.example.h
+.pio
+.vscode

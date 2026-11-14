@@ -1,29 +1,25 @@
 # Infratic-example
-# Infratic Example: ESP32 DHT11 Sensor to Solana Blockchain
+# Infratic Example: x402 Escrow on ESP32
 
-**This is a basic example project demonstrating how to use the [Infratic C++ Library](https://github.com/infraticxyz-lab/Infratic-lib) to send data from a microcontroller directly to the blockchain.**
-
-This specific example uses an **ESP32** and **DHT11 Sensor** to send **temperature and humidity data directly to the Solana blockchain**.
+**This example shows how to use the [Infratic C++ Library](https://github.com/infraticxyz-lab/Infratic-lib) to run an x402 escrow flow on Solana directly from an ESP32.**
 
 ## 📦 What This Example Does
 
-- Reads temperature and humidity using DHT11.
-- Signs and sends on-chain transactions using the Infratic library.
-- Stores data on Solana using an Anchor-compatible smart contract (example contract not included here, this focuses on the device side).
+- Creates an escrow (buyer locks SOL for an order)
+- Reads the escrow account from the chain
+- Seller confirms delivery with a proof hash
+- Buyer releases the payment to the seller
+- Optional scenarios: cancel after expiration, dispute
 
-## 🛠️ Wiring Diagram
-
-Refer to the following schematic to connect your DHT11 sensor to your ESP32:
-
-![Wiring Diagram](image.png)
+The escrow program used on devnet: `3kk7vGfWwT7Uq7M6uV5cfSyXodbsr7Py6gmBYDCMvstQ`
 
 ## 🚀 How to Run
 
-1.  Update `ssid`, `password`, and Solana keys in `main.cpp`.
-2.  Ensure you have the Infratic C++ library correctly included in your project.
-3.  Flash the code to your ESP32.
-4.  Open Serial Monitor to watch transactions being prepared and sent.
-5.  Verify successful transactions on [Solana Explorer](https://explorer.solana.com?cluster=devnet).
+1. Copy `include/secrets.example.h` to `include/secrets.h` and fill in WiFi and devnet wallet keys. `secrets.h` is ignored by git.
+2. Make sure buyer and seller wallets have devnet SOL.
+3. Build and flash with PlatformIO. The project uses `../Infratic-lib` as the library (see `platformio.ini`).
+4. Open Serial Monitor (115200) to watch the transactions.
+5. Verify transactions on [Solana Explorer](https://explorer.solana.com?cluster=devnet).
 
 ---
 
